@@ -390,10 +390,11 @@
         </div>
         <div class="topbar-actions">
           <input id="in-import" type="file" accept=".json,application/json" class="hidden" />
-          <button id="btn-backup" class="btn btn-secondary btn-sm" title="Send or download sync file for another device">Send / Save Sync</button>
-          <button id="btn-import" class="btn btn-secondary btn-sm" title="Load a sync file from Google Drive or Downloads">Load Sync File</button>
-          <button id="btn-top-heading" class="btn btn-secondary">+ New Heading</button>
+          <button id="btn-cloud-sync" class="btn btn-primary" title="Sync all photos & headings with Google Drive">☁️ Sync Now</button>
           <button id="btn-top-scan" class="btn btn-primary">+ Load Photo</button>
+          <button id="btn-top-heading" class="btn btn-secondary">+ New Heading</button>
+          <button id="btn-backup" class="btn btn-ghost btn-sm" title="Download offline backup JSON">Backup</button>
+          <button id="btn-import" class="btn btn-ghost btn-sm" title="Load offline backup JSON">Restore</button>
         </div>
       </header>
 
@@ -692,6 +693,11 @@
           <strong>Built-in Photo AI is always active.</strong> It checks resolution, lighting, blur, ink presence, camera-filename dates, year typos, heading match, maintenance keywords, and duplicates locally.
         </div>
         <div class="field">
+          <label for="s-sync-code">Cloud Sync Password (Google Drive 1-Button Sync)</label>
+          <input id="s-sync-code" type="password" placeholder="Enter your private sync password" />
+          <span style="font-size:11.5px;color:var(--ink-muted)">Saved only on this device so ☁️ Sync Now connects securely to your Google Drive.</span>
+        </div>
+        <div class="field">
           <label for="s-key">Optional: Gemini API Key (for handwriting OCR)</label>
           <input id="s-key" type="password" placeholder="AIza…" />
           <span style="font-size:11.5px;color:var(--ink-muted)">Saved only in your browser to read handwritten notes directly from sheet photos via Gemini Vision.</span>
@@ -709,6 +715,7 @@
   <script>
     const TODAY = new Date().toISOString().slice(0, 10);
     const DRIVE_ROOT = "https://drive.google.com/drive/folders/1dDZb89VSKVyKmr04qB26q_WQojXyzX4V";
+    const CLOUD_SYNC_URL = "https://script.google.com/macros/s/AKfycby-UqpA2ht8EAD7odwVEUT3m-RuG6lGdrdMYvudJTanA20yYdRQjPSvB-KE0Wf7vJs8/exec";
     const TOOLSHED_DRIVE = "https://drive.google.com/drive/folders/1hjRX-l7ESOE6NWz2QTHWKM5q4YxMsEIT";
     const ATTENTION = ["broken","leak","leaking","missing","damaged","unsafe","hazard","repair","replace","empty","low","fault","order","jammed","cracked","loose","fail","issue","urgent"];
     const INIT_HEADINGS = [{
@@ -1130,7 +1137,7 @@
     $("x-scan").onclick = closeScan; $("b-cancel").onclick = closeScan;
     $("x-h").onclick = () => $("h-modal").classList.add("hidden"); $("c-h").onclick = () => $("h-modal").classList.add("hidden");
     $("x-d").onclick = () => $("d-modal").classList.add("hidden");
-    $("btn-open-settings").onclick = () => { $("sidebar").classList.remove("open"); $("s-key").value = localStorage.getItem("sv_key") || ""; $("s-modal").classList.remove("hidden"); };
+    $("btn-open-settings").onclick = () => { $("sidebar").classList.remove("open"); $("s-sync-code").value = localStorage.getItem("sv_sync_code") || ""; $("s-key").value = localStorage.getItem("sv_key") || ""; $("s-modal").classList.remove("hidden"); };
     $("x-s").onclick = () => $("s-modal").classList.add("hidden"); $("c-s").onclick = () => $("s-modal").classList.add("hidden");
 
     // Google Drive Direct Helpers (Link Loader + Optional OAuth Live Browser & Upload)
@@ -1370,8 +1377,12 @@
       state.sheets.unshift(rec);
       state.sc.saved.add(state.sc.idx);
       const uploadedToDrive = await uploadToDriveIfConnected(dataUrl, fn, h);
+      let cloudSynced = false;
+      if (localStorage.getItem("sv_sync_code")) {
+        cloudSynced = await pushSheetToCloud(rec);
+      }
       if ($("f-auto-dl").checked) { const a = document.createElement("a"); a.href = dataUrl; a.download = fn; a.click(); }
-      renderAll(); toast(uploadedToDrive ? `Saved "${fn}" & uploaded to Google Drive!` : `Saved "${fn}"`);
+      renderAll(); toast((uploadedToDrive || cloudSynced) ? `Saved "${fn}" & synced to Google Drive! ☁️` : `Saved "${fn}"`);
       const next = state.sc.queue.findIndex((_, i) => !state.sc.saved.has(i));
       if (next !== -1) { state.sc.idx = next; $("f-title").value=""; $("f-notes").value=""; $("f-date").value=TODAY; renderQueue(); loadFile(state.sc.queue[next]); }
       else closeScan();
@@ -1405,10 +1416,120 @@
 
     $("s-form").onsubmit = (e) => {
       e.preventDefault();
+      const sc = $("s-sync-code").value.trim();
+      if (sc) localStorage.setItem("sv_sync_code", sc); else localStorage.removeItem("sv_sync_code");
       const k = $("s-key").value.trim();
       if (k) localStorage.setItem("sv_key", k); else localStorage.removeItem("sv_key");
-      $("s-modal").classList.add("hidden"); renderAll(); toast("AI settings saved");
+      $("s-modal").classList.add("hidden"); renderAll(); toast("Settings saved");
     };
+
+    async function cloudPost(payload) {
+      const resp = await fetch(CLOUD_SYNC_URL, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
+        body: JSON.stringify(payload),
+        redirect: "follow"
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      return resp.json();
+    }
+
+    async function pushSheetToCloud(rec) {
+      const code = localStorage.getItem("sv_sync_code");
+      if (!code) return false;
+      try {
+        await cloudPost({ code, action: "list", headings: state.headings });
+        const r = await cloudPost({ code, action: "putSheet", sheet: rec });
+        return !!(r && r.ok);
+      } catch {
+        return false;
+      }
+    }
+
+    let cloudSyncRunning = false;
+    async function runCloudSync() {
+      if (cloudSyncRunning) return;
+      let code = (localStorage.getItem("sv_sync_code") || "").trim();
+      if (!code) {
+        const entered = prompt("Enter your private SheetVault Sync Password (only asked once on this device):");
+        if (!entered || !entered.trim()) return;
+        code = entered.trim();
+      }
+      const btn = $("btn-cloud-sync");
+      cloudSyncRunning = true;
+      btn.disabled = true;
+      btn.textContent = "☁️ Syncing…";
+      try {
+        const listRes = await cloudPost({ code, action: "list", headings: state.headings });
+        if (!listRes || !listRes.ok) {
+          const msg = (listRes && listRes.error) || "Sync failed";
+          if (msg.toLowerCase().includes("code")) localStorage.removeItem("sv_sync_code");
+          toast(msg);
+          return;
+        }
+        localStorage.setItem("sv_sync_code", code);
+
+        let addedH = 0;
+        const localHMap = new Map(state.headings.map((h) => [h.id, h]));
+        for (const h of (listRes.headings || [])) {
+          if (!h || !h.id) continue;
+          const existing = localHMap.get(h.id);
+          if (!existing) {
+            await dbPut("headings", h);
+            state.headings.push(h);
+            localHMap.set(h.id, h);
+            addedH++;
+          } else if (h.driveUrl && existing.driveUrl !== h.driveUrl) {
+            existing.driveUrl = h.driveUrl;
+            await dbPut("headings", existing);
+          }
+        }
+
+        const remoteIds = new Set(listRes.sheetIds || []);
+        const localIds = new Set(state.sheets.map((s) => s.id));
+        const toUpload = state.sheets.filter((s) => !remoteIds.has(s.id));
+        const toDownload = (listRes.sheetIds || []).filter((id) => !localIds.has(id));
+
+        let uploaded = 0;
+        for (let i = 0; i < toUpload.length; i++) {
+          btn.textContent = `☁️ Sending ${i + 1}/${toUpload.length}…`;
+          const r = await cloudPost({ code, action: "putSheet", sheet: toUpload[i] });
+          if (r && r.ok) uploaded++;
+        }
+
+        let downloaded = 0;
+        for (let i = 0; i < toDownload.length; i++) {
+          btn.textContent = `☁️ Fetching ${i + 1}/${toDownload.length}…`;
+          const r = await cloudPost({ code, action: "getSheet", id: toDownload[i] });
+          if (r && r.ok && r.sheet && r.sheet.id) {
+            await dbPut("sheets", r.sheet);
+            state.sheets.push(r.sheet);
+            downloaded++;
+          }
+        }
+
+        state.sheets.sort((a, b) => (b.date + (b.createdAt || "")).localeCompare(a.date + (a.createdAt || "")));
+        renderAll();
+
+        if (uploaded === 0 && downloaded === 0 && addedH === 0) {
+          toast("☁️ Everything is already in sync!");
+        } else {
+          const bits = [];
+          if (uploaded) bits.push(`sent ${uploaded}`);
+          if (downloaded) bits.push(`fetched ${downloaded}`);
+          if (addedH) bits.push(`${addedH} heading${addedH === 1 ? "" : "s"}`);
+          toast(`☁️ Synced! (${bits.join(", ")})`);
+        }
+      } catch (err) {
+        toast("☁️ Could not reach Google Drive — check your connection and try again");
+      } finally {
+        cloudSyncRunning = false;
+        btn.disabled = false;
+        btn.textContent = "☁️ Sync Now";
+      }
+    }
+
+    $("btn-cloud-sync").onclick = runCloudSync;
 
     $("btn-backup").onclick = async () => {
       const json = JSON.stringify({ headings: state.headings, sheets: state.sheets, exportedAt: new Date().toISOString() }, null, 2);
